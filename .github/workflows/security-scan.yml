@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [code, dependencies, iac, container]
+        lane: [code, image]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,28 +43,40 @@ jobs:
         with:
           python-version: '3.11'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.lane == 'code'
         with:
           node-version: '22'
       - name: Install pinned Snyk CLI
+        if: matrix.lane == 'code'
         run: |
           npm install --global snyk@1.1309.0
           snyk --version
-      - name: Resolve Python application dependencies
-        if: matrix.lane == 'dependencies'
+      - name: Install release Trivy version (verified checksum)
+        if: matrix.lane == 'image'
         run: |
-          python -m venv .venv-sca
-          .venv-sca/bin/python -m pip install --requirement requirements.txt
+          test "$RUNNER_OS/$RUNNER_ARCH" = "Linux/X64" || {
+            echo "::error::The image lane requires a Linux x64 runner"
+            exit 1
+          }
+          archive="$RUNNER_TEMP/trivy_0.74.0_Linux-64bit.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz \
+            --output "$archive"
+          echo "2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a  $archive" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/release-scan-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/release-scan-bin" trivy
+          echo "$RUNNER_TEMP/release-scan-bin" >> "$GITHUB_PATH"
       - name: Scan and record native evidence
         env:
           SCAN_LANE: ${{ matrix.lane }}
-          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+          SNYK_TOKEN: ${{ matrix.lane == 'code' && secrets.SNYK_TOKEN || '' }}
           SNYK_ORG: ${{ vars.SNYK_ORG }}
         run: python .github/security/pipeline.py scan "$SCAN_LANE"
       - name: Preserve reports and explicit scan status
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: snyk-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: release-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: security-reports/
           retention-days: 30
           if-no-files-found: warn
@@ -81,10 +93,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-      - name: Download this attempt's evidence
+      - name: Download this run's release evidence
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: snyk-*-${{ github.run_id }}-*
+          pattern: release-*-${{ github.run_id }}-*
           path: security-reports/
           merge-multiple: false
       - name: Import completed scans into DefectDojo

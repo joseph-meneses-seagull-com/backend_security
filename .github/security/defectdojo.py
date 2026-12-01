@@ -43,7 +43,7 @@ def multipart(fields: dict[str, object], report: Path) -> tuple[bytes, str]:
         for key, value in fields.items()
     ]
     parts.append(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="results.sarif"\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{report.name}"\r\n'
         "Content-Type: application/sarif+json\r\n\r\n".encode()
         + report.read_bytes() + b"\r\n"
     )
@@ -128,6 +128,7 @@ def engagement_metadata(context: dict[str, str]) -> dict[str, object]:
             f"Repository URL: {repository_url}", f"Commit SHA: {context['sha']}",
             f"Source ref: {context['ref']}", f"Deployed version: {VERSION}",
             f"GitHub Actions run: {repository_url}/actions/runs/{context['run_id']}",
+            "Expected test lanes: TPL Build: Container Image; Source Code: Snyk Code",
             "Each completed lane is imported once. No reimport or automatic closure.",
         ]),
         "engagement_type": "CI/CD", "status": "In Progress",
@@ -164,7 +165,7 @@ def publish() -> None:
     if identifier(client.request("GET", f"product_types/{PRODUCT_TYPE}/").get("id")) != PRODUCT_TYPE:
         raise ValueError("Unexpected DefectDojo Product Type")
     product = client.ensure("products/", {"name": PRODUCT, "prod_type": PRODUCT_TYPE}, {
-        "description": "Product X, release 1.0. Automated Snyk security scan evidence.",
+        "description": "Product X, release 1.0. Snyk Code and Trivy image scan evidence.",
     })
     name = f"{context['repository']}:{VERSION} (run {context['run_id']})"
     engagement = client.ensure(
@@ -175,14 +176,11 @@ def publish() -> None:
     for lane in LANES:
         try:
             status, report = load_report(lane)
-            if status["status"] == "not_applicable":
-                outcome = "NOT APPLICABLE: no supported IaC projects; no Test imported"
-            else:
-                test = import_report(client, engagement, lane, report)
-                outcome = (
-                    f"Test {test}; native report attempt {status['attempt']}: "
-                    f"{status['results']} SARIF results; Snyk exit {status['exit_code']}"
-                )
+            test = import_report(client, engagement, lane, report)
+            outcome = (
+                f"Test {test}; native report attempt {status['attempt']}: "
+                f"{status['results']} SARIF results; {status['scanner']} exit {status['exit_code']}"
+            )
             print(f"{lane}: {outcome}")
             lines.append(f"| {lane} | {outcome} |")
         except (OSError, ValueError, RuntimeError) as error:

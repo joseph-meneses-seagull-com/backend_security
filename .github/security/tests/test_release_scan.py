@@ -32,12 +32,34 @@ ENVIRONMENT = {
 }
 
 
-def sarif(count: int = 1) -> dict:
+def sarif(count: int = 1, scanner: str = "Snyk") -> dict:
     return {
         "version": "2.1.0",
         "runs": [{
-            "tool": {"driver": {"name": "Snyk"}},
+            "tool": {"driver": {"name": scanner}},
             "results": [{"ruleId": "example-rule"} for _ in range(count)],
+        }],
+    }
+
+
+def trivy_report(count: int = 1) -> dict:
+    return {
+        "SchemaVersion": 2,
+        "ArtifactName": "backend-security:unit-test",
+        "ArtifactType": "container_image",
+        "Metadata": {"OS": {"Family": "debian", "Name": "12"}},
+        "Results": [{
+            "Target": "Debian 12", "Class": "os-pkgs", "Type": "debian",
+            "Vulnerabilities": [{
+                "VulnerabilityID": f"CVE-2099-{index + 1:04d}",
+                "PkgName": "fixture-package", "InstalledVersion": "1.0",
+                "FixedVersion": "1.1", "Severity": "HIGH",
+                "Title": "Synthetic converter regression fixture",
+                "Description": "Not a real scan finding.",
+                "PrimaryURL": "https://example.test/synthetic-finding",
+                "CweIDs": ["CWE-125"],
+                "CVSS": {"nvd": {"V3Score": 7.5}},
+            } for index in range(count)],
         }],
     }
 
@@ -51,14 +73,18 @@ class Fixture(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, ENVIRONMENT, clear=True))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
 
-    def evidence(self, lane: str, exit_code: int = 1) -> Path:
+    def evidence(self, lane: str, exit_code: int | None = None) -> Path:
         directory = self.root / lane
         directory.mkdir(exist_ok=True)
-        report = directory / "results.sarif"
-        report.write_text(json.dumps(sarif()), encoding="utf-8")
+        report = directory / ("test-code.sarif" if lane == "code" else "trivy_results.sarif")
+        scanner = "Snyk Code" if lane == "code" else "Trivy"
+        report.write_text(json.dumps(sarif(scanner=scanner)), encoding="utf-8")
+        if lane == "image":
+            (directory / "trivy_raw.json").write_text(json.dumps(trivy_report()), encoding="utf-8")
         status = {
             **pipeline.provenance(), "lane": lane, "status": "completed",
-            "exit_code": exit_code, "results": 1, "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+            "exit_code": exit_code if exit_code is not None else (1 if lane == "code" else 0),
+            "results": 1, "attempt": os.environ["GITHUB_RUN_ATTEMPT"], "scanner": scanner,
         }
         (directory / "status.json").write_text(json.dumps(status), encoding="utf-8")
         return report
@@ -82,31 +108,48 @@ class ScanTests(Fixture):
         self.assertEqual(pipeline.validate_url("https://dojo.example.test/subpath/"),
                          "https://dojo.example.test/subpath")
 
-    def test_each_lane_keeps_native_sarif_and_container_builds_first(self) -> None:
+    def test_release_lanes_keep_their_formats_and_image_builds_before_trivy(self) -> None:
         for lane in pipeline.LANES:
             with self.subTest(lane=lane):
                 def execute(args, **kwargs):
                     if args[0] == "snyk":
                         output = next(a.split("=", 1)[1] for a in args if a.startswith("--sarif-file-output="))
                         Path(output).write_text(json.dumps(sarif()), encoding="utf-8")
+                    elif args[:2] == ["trivy", "image"]:
+                        Path(args[args.index("--output") + 1]).write_text(json.dumps(trivy_report()))
+                    elif args[:2] == ["trivy", "convert"]:
+                        Path(args[args.index("--output") + 1]).write_text(json.dumps(sarif(scanner="Trivy")))
                     return subprocess.CompletedProcess(args, 1 if args[0] == "snyk" else 0)
 
                 with patch.object(pipeline.subprocess, "run", side_effect=execute) as run:
                     pipeline.scan(lane)
                 status, report = pipeline.load_report(lane)
 
-                self.assertEqual(status["exit_code"], 1)
-                self.assertEqual(json.loads(report.read_text()), sarif())
                 commands = [call.args[0] for call in run.call_args_list]
-                self.assertEqual(commands[-1][:3], pipeline.command(lane, report)[:3])
-                self.assertIn("--org=unit-test-org", commands[-1])
-                if lane == "container":
+                if lane == "image":
+                    self.assertEqual((status["exit_code"], report.name), (0, "trivy_results.sarif"))
+                    self.assertEqual(json.loads(report.read_text()), sarif(scanner="Trivy"))
                     self.assertEqual(commands[0], [
                         "docker", "build", "--file", "Dockerfile.backend_security",
                         "--tag", f"backend-security:{ENVIRONMENT['GITHUB_SHA']}", ".",
                     ])
-                if lane == "dependencies":
-                    self.assertIn("--command=.venv-sca/bin/python", commands[-1])
+                    self.assertEqual(commands[1], [
+                        "trivy", "image", "--image-src", "docker", "--scanners", "vuln",
+                        "--pkg-types", "os,library", "--exit-code", "0", "--timeout", "30m",
+                        "--format", "json", "--output", str(report.with_name("trivy_raw.json")),
+                        f"backend-security:{ENVIRONMENT['GITHUB_SHA']}",
+                    ])
+                    self.assertEqual(commands[2], [
+                        "trivy", "convert", "--format", "sarif", "--output",
+                        str(report), str(report.with_name("trivy_raw.json")),
+                    ])
+                else:
+                    self.assertEqual((status["exit_code"], report.name), (1, "test-code.sarif"))
+                    self.assertEqual(json.loads(report.read_text()), sarif())
+                    self.assertEqual(commands, [[
+                        "snyk", "code", "test", ".", "--org=unit-test-org", "--sarif",
+                        f"--sarif-file-output={report.resolve()}",
+                    ]])
 
     def test_clean_native_scan_is_not_treated_as_missing_evidence(self) -> None:
         def execute(args, **kwargs):
@@ -119,34 +162,76 @@ class ScanTests(Fixture):
 
         self.assertEqual(pipeline.load_report("code")[0]["results"], 0)
 
-    def test_absent_iac_is_explicitly_not_applicable_without_fake_sarif(self) -> None:
-        self.evidence("iac")
-        with patch.object(pipeline.subprocess, "run", return_value=subprocess.CompletedProcess([], 3)):
-            pipeline.scan("iac")
-
-        status, report = pipeline.load_report("iac")
-        self.assertEqual(status["status"], "not_applicable")
-        self.assertFalse(report.exists())
+    def test_malformed_or_os_blind_trivy_reports_cannot_look_clean(self) -> None:
+        documents = [
+            [], {}, {**trivy_report(), "SchemaVersion": 1},
+            {**trivy_report(), "Metadata": None},
+            {**trivy_report(), "Metadata": {"OS": {"Family": "none"}}},
+            {**trivy_report(), "Results": None},
+            {**trivy_report(), "Results": [None]},
+            {**trivy_report(), "Results": [{"Vulnerabilities": {}}]},
+            {**trivy_report(), "Results": [{"Vulnerabilities": [None]}]},
+        ]
+        path = self.root / "trivy_raw.json"
+        for document in documents:
+            path.write_text(json.dumps(document), encoding="utf-8")
+            with self.subTest(document=document), self.assertRaises(ValueError):
+                pipeline.image_results(path)
+        path.write_text(json.dumps({**trivy_report(), "Results": [{"Vulnerabilities": None}]}))
+        self.assertEqual(pipeline.image_results(path), 0)
 
     def test_tool_errors_and_missing_reports_never_reuse_stale_success(self) -> None:
-        for lane, exit_code in (("code", 2), ("dependencies", 3), ("container", 2), ("iac", 2), ("code", 0)):
-            with self.subTest(lane=lane, exit=exit_code):
-                self.evidence(lane)
+        for exit_code in (2, 3, 0):
+            with self.subTest(exit=exit_code):
+                self.evidence("code")
                 with patch.object(pipeline.subprocess, "run", return_value=subprocess.CompletedProcess([], exit_code)):
                     with self.assertRaises((RuntimeError, FileNotFoundError)):
-                        pipeline.scan(lane)
-                status = json.loads((self.root / lane / "status.json").read_text())
+                        pipeline.scan("code")
+                status = json.loads((self.root / "code/status.json").read_text())
                 self.assertEqual(status["status"], "failed")
                 with self.assertRaisesRegex(ValueError, "did not complete"):
-                    pipeline.load_report(lane)
+                    pipeline.load_report("code")
 
-    def test_failed_image_build_records_failure_and_never_calls_snyk(self) -> None:
+    def test_failed_image_build_records_failure_and_never_calls_trivy(self) -> None:
         with patch.object(pipeline.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["docker"])) as run:
             with self.assertRaises(subprocess.CalledProcessError):
-                pipeline.scan("container")
+                pipeline.scan("image")
 
         self.assertEqual(run.call_count, 1)
-        self.assertEqual(json.loads((self.root / "container/status.json").read_text())["status"], "failed")
+        self.assertEqual(json.loads((self.root / "image/status.json").read_text())["status"], "failed")
+
+    def test_trivy_errors_missing_reports_and_dropped_findings_fail_closed(self) -> None:
+        for failure in ("image", "convert", "missing-json", "missing-sarif", "dropped-findings"):
+            with self.subTest(failure=failure):
+                self.evidence("image")
+                def execute(args, **kwargs):
+                    if args[0] == "trivy":
+                        stage = args[1]
+                        if stage == failure:
+                            raise subprocess.CalledProcessError(1, args)
+                        output = Path(args[args.index("--output") + 1])
+                        if stage == "image" and failure != "missing-json":
+                            output.write_text(json.dumps(trivy_report()))
+                        elif stage == "convert" and failure != "missing-sarif":
+                            count = 0 if failure == "dropped-findings" else 1
+                            output.write_text(json.dumps(sarif(count, "Trivy")))
+                    return subprocess.CompletedProcess(args, 0)
+
+                with patch.object(pipeline.subprocess, "run", side_effect=execute):
+                    with self.assertRaises((subprocess.CalledProcessError, ValueError, FileNotFoundError)):
+                        pipeline.scan("image")
+                self.assertEqual(json.loads((self.root / "image/status.json").read_text())["status"], "failed")
+                with self.assertRaisesRegex(ValueError, "did not complete"):
+                    pipeline.load_report("image")
+
+    def test_image_replay_checks_native_json_count_and_exit_contract(self) -> None:
+        report = self.evidence("image", exit_code=1)
+        with self.assertRaisesRegex(ValueError, "did not complete"):
+            pipeline.load_report("image")
+        self.evidence("image")
+        report.with_name("trivy_raw.json").write_text(json.dumps(trivy_report(0)))
+        with self.assertRaisesRegex(ValueError, "lost findings"):
+            pipeline.load_report("image")
 
     def test_rejects_malformed_sarif_or_missing_tool_provenance(self) -> None:
         documents = [
@@ -168,7 +253,7 @@ class ScanTests(Fixture):
     def test_publication_requires_matching_execution_lane_and_result_count(self) -> None:
         changes = [
             {"sha": "another-commit"}, {"run_id": "another-run"},
-            {"repository": "another/repository"}, {"lane": "container"},
+            {"repository": "another/repository"}, {"lane": "image"},
             {"results": 100}, {"status": "not_applicable", "exit_code": 3},
             {"status": "completed", "exit_code": 2},
             {"attempt": "0"}, {"attempt": "2"},
@@ -186,13 +271,13 @@ class ScanTests(Fixture):
 
     def test_partial_rerun_reuses_previous_lanes_but_never_hides_a_newer_failure(self) -> None:
         self.evidence("code")
-        first = self.root / "snyk-code-123-1"
+        first = self.root / "release-code-123-1"
         first.mkdir()
         (self.root / "code").rename(first / "code")
         with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
             self.assertEqual(pipeline.load_report("code")[0]["attempt"], "1")
             self.evidence("code")
-            second = self.root / "snyk-code-123-2"
+            second = self.root / "release-code-123-2"
             second.mkdir()
             (self.root / "code").rename(second / "code")
             self.assertEqual(pipeline.load_report("code")[0]["attempt"], "2")
@@ -216,6 +301,11 @@ class ScanTests(Fixture):
             with self.assertRaises(SystemExit) as error:
                 pipeline.main()
         self.assertEqual(error.exception.code, 2)
+        for removed_lane in ("dependencies", "iac", "container"):
+            with patch.object(sys, "argv", ["pipeline.py", "scan", removed_lane]), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    pipeline.main()
+            self.assertEqual(error.exception.code, 2)
 
 
 class DefectDojoTests(Fixture):
@@ -272,6 +362,7 @@ class DefectDojoTests(Fixture):
         self.assertEqual([p.get_param("name", header="content-disposition") for p in parts],
                          ["engagement", "scan_type", "file"])
         self.assertEqual(parts[-1].get_payload(decode=True), report.read_bytes())
+        self.assertEqual(parts[-1].get_filename(), "test-code.sarif")
 
     def test_lookup_is_exact_scoped_and_paginates_without_following_next_url(self) -> None:
         client = self.client()
@@ -285,6 +376,30 @@ class DefectDojoTests(Fixture):
         self.assertIn("prod_type=23", request.call_args.args[1])
         self.assertIn("offset=100", request.call_args.args[1])
         self.assertTrue(request.call_args.args[1].startswith("products/?"))
+
+    def test_image_import_preserves_release_tpl_test_and_sarif_format(self) -> None:
+        client = self.client()
+        client.opener = Mock()
+        client.opener.open.return_value = io.BytesIO(b'{"test": 99}')
+        report = self.evidence("image")
+
+        with patch.object(client, "find", return_value=None) as find:
+            test = defectdojo.import_report(client, 7, "image", report)
+
+        find.assert_called_once_with("tests/", {"engagement": 7, "title": "TPL Build: Container Image"})
+        self.assertEqual(test, 99)
+        request = client.opener.open.call_args.args[0]
+        message = BytesParser(policy=policy.default).parsebytes(
+            f"Content-Type: {request.get_header('Content-type')}\r\n\r\n".encode() + request.data
+        )
+        parts = {
+            part.get_param("name", header="content-disposition"): part
+            for part in message.iter_parts()
+        }
+        self.assertEqual(parts["test_title"].get_payload(decode=True), b"TPL Build: Container Image")
+        self.assertEqual(parts["scan_type"].get_payload(decode=True), b"SARIF")
+        self.assertEqual(parts["file"].get_filename(), "trivy_results.sarif")
+        self.assertEqual(parts["file"].get_payload(decode=True), report.read_bytes())
 
     def test_lookup_rejects_ambiguity_malformed_and_nonadvancing_pages(self) -> None:
         client = self.client()
@@ -362,8 +477,9 @@ class DefectDojoTests(Fixture):
         metadata = client.ensure.call_args_list[1].args[2]
         self.assertEqual(metadata["source_code_management_uri"], "https://github.com/example/backend_security")
         self.assertIn("Commit SHA: " + ENVIRONMENT["GITHUB_SHA"], metadata["description"])
-        self.assertEqual(upload.call_count, 4)
-        self.assertIn("Test 41; native report attempt 1: 1 SARIF results; Snyk exit 1", summary.read_text())
+        self.assertEqual([call.args[2] for call in upload.call_args_list], ["code", "image"])
+        self.assertIn("Test 41; native report attempt 1: 1 SARIF results; Snyk Code exit 1", summary.read_text())
+        self.assertIn("Test 41; native report attempt 1: 1 SARIF results; Trivy exit 0", summary.read_text())
         with patch.dict(os.environ, {"GITHUB_RUN_ID": "124"}):
             for lane in pipeline.LANES:
                 self.evidence(lane)
@@ -374,22 +490,18 @@ class DefectDojoTests(Fixture):
                 "name": "example/backend_security:1.0 (run 124)", "product": 8,
             })
 
-    def test_publish_marks_partial_failure_and_iac_not_applicable_without_fake_import(self) -> None:
+    def test_publish_marks_missing_lane_failure_without_claiming_full_coverage(self) -> None:
         self.evidence("code")
-        self.evidence("container")
-        with patch.object(pipeline.subprocess, "run", return_value=subprocess.CompletedProcess([], 3)):
-            pipeline.scan("iac")
         client = Mock(spec=defectdojo.Client)
         client.request.return_value = {"id": 23}
         client.ensure.side_effect = [8, 9]
         summary = self.root / "summary.md"
 
-        with patch.object(defectdojo, "Client", return_value=client), patch.object(defectdojo, "import_report", side_effect=[41, defectdojo.ApiError(503, "POST", "import-scan/")]) as upload, patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
-            with self.assertRaisesRegex(RuntimeError, "dependencies, container"):
+        with patch.object(defectdojo, "Client", return_value=client), patch.object(defectdojo, "import_report", return_value=41) as upload, patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            with self.assertRaisesRegex(RuntimeError, "failed lanes: image"):
                 defectdojo.publish()
 
-        self.assertEqual(upload.call_count, 2)
-        self.assertIn("NOT APPLICABLE", summary.read_text())
+        self.assertEqual(upload.call_count, 1)
         self.assertIn("FAILED", summary.read_text())
 
     def test_publish_rejects_wrong_product_type_before_writing(self) -> None:

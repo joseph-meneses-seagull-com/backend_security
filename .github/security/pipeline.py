@@ -1,4 +1,4 @@
-"""Run independent Snyk lanes and retain native SARIF with execution provenance."""
+"""Run the release Code/Image lanes and retain their native scan evidence."""
 
 import argparse
 import json
@@ -9,10 +9,9 @@ from urllib.parse import urlsplit
 
 LANES = {
     "code": "Source Code: Snyk Code",
-    "dependencies": "Dependencies: Snyk Open Source",
-    "iac": "Infrastructure: Snyk IaC",
-    "container": "TPL Build: Container Image",
+    "image": "TPL Build: Container Image",
 }
+REPORT_FILES = {"code": "test-code.sarif", "image": "trivy_results.sarif"}
 REPORTS = Path("security-reports")
 
 
@@ -77,56 +76,87 @@ def sarif_results(path: Path) -> int:
     return count
 
 
-def command(lane: str, report: Path) -> list[str]:
-    commands = {
-        "code": ["snyk", "code", "test", "."],
-        "dependencies": [
-            "snyk", "test", "--file=requirements.txt", "--package-manager=pip",
-            "--command=.venv-sca/bin/python",
-        ],
-        "iac": ["snyk", "iac", "test", "."],
-        "container": [
-            "snyk", "container", "test", f"backend-security:{required('GITHUB_SHA')}",
-            "--file=Dockerfile.backend_security",
-        ],
-    }
-    return commands[lane] + [
-        f"--org={required('SNYK_ORG')}", f"--sarif-file-output={report.resolve()}",
-    ]
+def image_results(path: Path) -> int:
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or report.get("SchemaVersion") != 2:
+        raise ValueError("Expected a native Trivy JSON report with SchemaVersion 2")
+    metadata = report.get("Metadata")
+    operating_system = metadata.get("OS") if isinstance(metadata, dict) else None
+    family = operating_system.get("Family") if isinstance(operating_system, dict) else None
+    if not isinstance(family, str) or family.lower() in ("", "none", "unknown"):
+        raise ValueError("Trivy did not identify the Python image's operating system")
+    results = report.get("Results")
+    if not isinstance(results, list):
+        raise ValueError("Trivy report is missing its Results list")
+    count = 0
+    for result in results:
+        if not isinstance(result, dict):
+            raise ValueError("Invalid Trivy result")
+        vulnerabilities = result.get("Vulnerabilities")
+        if vulnerabilities is None:
+            continue
+        if not isinstance(vulnerabilities, list) or any(
+            not isinstance(item, dict) for item in vulnerabilities
+        ):
+            raise ValueError("Invalid Trivy vulnerability list")
+        count += len(vulnerabilities)
+    return count
+
+
+def scan_code(report: Path) -> int:
+    result = subprocess.run([
+        "snyk", "code", "test", ".", f"--org={required('SNYK_ORG')}",
+        "--sarif", f"--sarif-file-output={report.resolve()}",
+    ], check=False)
+    if result.returncode not in (0, 1):
+        raise RuntimeError(f"Snyk Code failed with exit code {result.returncode}")
+    return result.returncode
+
+
+def scan_image(report: Path) -> int:
+    image = f"backend-security:{required('GITHUB_SHA')}"
+    raw = report.with_name("trivy_raw.json")
+    raw.unlink(missing_ok=True)
+    subprocess.run([
+        "docker", "build", "--file", "Dockerfile.backend_security",
+        "--tag", image, ".",
+    ], check=True)
+    subprocess.run([
+        "trivy", "image", "--image-src", "docker", "--scanners", "vuln",
+        "--pkg-types", "os,library", "--exit-code", "0", "--timeout", "30m",
+        "--format", "json", "--output", str(raw), image,
+    ], check=True)
+    image_results(raw)
+    subprocess.run([
+        "trivy", "convert", "--format", "sarif",
+        "--output", str(report), str(raw),
+    ], check=True)
+    return 0
 
 
 def scan(lane: str) -> None:
     directory = REPORTS / lane
     directory.mkdir(parents=True, exist_ok=True)
-    report = directory / "results.sarif"
+    report = directory / REPORT_FILES[lane]
     report.unlink(missing_ok=True)
     status: dict[str, object] = {
         **provenance(), "lane": lane, "status": "failed",
         "attempt": required("GITHUB_RUN_ATTEMPT"),
     }
     try:
-        if lane == "container":
-            subprocess.run([
-                "docker", "build", "--file", "Dockerfile.backend_security",
-                "--tag", f"backend-security:{required('GITHUB_SHA')}", ".",
-            ], check=True)
-        result = subprocess.run(command(lane, report), check=False)
-        status["exit_code"] = result.returncode
-        if lane == "iac" and result.returncode == 3:
-            status["status"] = "not_applicable"
-            print("IaC NOT APPLICABLE: Snyk detected no supported infrastructure projects.")
-        elif result.returncode in (0, 1):
-            status["results"] = sarif_results(report)
-            status["status"] = "completed"
-            print(f"{lane}: completed; native SARIF results={status['results']}")
-        else:
-            raise RuntimeError(f"Snyk {lane} failed with exit code {result.returncode}")
+        status["scanner"] = "Snyk Code" if lane == "code" else "Trivy"
+        status["exit_code"] = scan_code(report) if lane == "code" else scan_image(report)
+        status["results"] = sarif_results(report)
+        if lane == "image" and status["results"] != image_results(directory / "trivy_raw.json"):
+            raise ValueError("Trivy SARIF lost findings from the native JSON report")
+        status["status"] = "completed"
+        print(f"{lane}: completed; native SARIF results={status['results']}")
     finally:
         (directory / "status.json").write_text(json.dumps(status, indent=2), encoding="utf-8")
 
 
 def load_report(lane: str) -> tuple[dict[str, object], Path]:
-    prefix = f"snyk-{lane}-{required('GITHUB_RUN_ID')}-"
+    prefix = f"release-{lane}-{required('GITHUB_RUN_ID')}-"
     artifacts = list(REPORTS.glob(prefix + "*"))
     artifact = max(artifacts, key=lambda p: int(p.name[len(prefix):])) if artifacts else None
     directory = artifact / lane if artifact is not None else REPORTS / lane
@@ -141,13 +171,14 @@ def load_report(lane: str) -> tuple[dict[str, object], Path]:
         raise ValueError(f"{lane}: invalid report attempt")
     if artifact is not None and attempt != int(artifact.name[len(prefix):]):
         raise ValueError(f"{lane}: artifact and report attempts do not match")
-    report = directory / "results.sarif"
-    if status.get("status") == "not_applicable" and lane == "iac" and status.get("exit_code") == 3:
-        return status, report
-    if status.get("status") != "completed" or status.get("exit_code") not in (0, 1):
+    report = directory / REPORT_FILES[lane]
+    allowed_exits = (0, 1) if lane == "code" else (0,)
+    if status.get("status") != "completed" or status.get("exit_code") not in allowed_exits:
         raise ValueError(f"{lane}: scan did not complete successfully")
     if sarif_results(report) != status.get("results"):
         raise ValueError(f"{lane}: SARIF results do not match recorded status")
+    if lane == "image" and image_results(directory / "trivy_raw.json") != status["results"]:
+        raise ValueError("Trivy SARIF lost findings from the native JSON report")
     return status, report
 
 

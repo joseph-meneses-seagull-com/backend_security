@@ -22,5 +22,4 @@ tree.txt
 
 # Excluir herramientas y resultados del escaneo de la imagen de aplicación
 .github/
-.venv-sca/
 security-reports/

@@ -107,7 +107,7 @@ En **Settings > Secrets and variables > Actions**, configura estos **Repository 
 
 | Secret | Valor |
 |---|---|
-| `SNYK_TOKEN` | Token de Snyk con acceso a los productos de escaneo utilizados. |
+| `SNYK_TOKEN` | Token con acceso a Snyk Code. Trivy no necesita este token. |
 | `DEFECTDOJO_URL` | URL base HTTPS de tu DefectDojo, sin `/api/v2` ni credenciales en la URL. |
 | `DEFECTDOJO_TOKEN` | Token API con permisos de lectura del Product Type 23 y creacion de Products, Engagements, Tests e importacion de scans dentro de ese ambito. |
 
@@ -116,7 +116,7 @@ Configura tambien esta **Repository variable**:
 | Variable | Valor |
 |---|---|
 | `SNYK_ORG` | ID o slug de tu organizacion de Snyk; no su nombre visible. |
-| `SECURITY_RUNNER` | Opcional: etiqueta de un runner Linux dedicado que tenga Docker y acceso de red a DefectDojo. Sin esta variable se usa `ubuntu-latest`. |
+| `SECURITY_RUNNER` | Opcional: etiqueta de un runner Linux x64 dedicado que tenga Docker y acceso de red a DefectDojo. Sin esta variable se usa `ubuntu-latest`. |
 
 Habilita **Actions** en el fork si GitHub muestra el aviso de workflows
 deshabilitados. Snyk Code debe estar habilitado en esa organizacion; las cuotas,
@@ -129,20 +129,22 @@ repositorio. No guardes tokens en archivos ni los pegues en logs.
 
 ### Cobertura y evidencias
 
-Se ejecutan cuatro lanes independientes con Snyk CLI **1.1309.0**:
+Se ejecutan unicamente los dos lanes del pipeline de releases:
 
-- **Code:** analisis estatico del codigo fuente.
-- **Dependencies:** dependencias Python de `requirements.txt`, resueltas en un
-  entorno virtual aislado. Las versiones no fijadas en el manifiesto pueden
-  cambiar entre ejecuciones.
-- **IaC:** configuraciones compatibles detectadas por Snyk. Si termina con codigo
-  3 (ningun proyecto compatible), se registra **NOT APPLICABLE** y no se inventa
-  SARIF ni un Test limpio. Dockerfile/Compose no sustituyen Terraform,
-  Kubernetes, CloudFormation o ARM.
-- **Container:** primero construye la imagen local con
+- **Code / Snyk Code (CLI 1.1309.0):** `snyk code test`, con SARIF nativo
+  **2.1.0** en `code/test-code.sarif`.
+- **Image / Trivy 0.74.0:** primero construye la imagen local con
   `docker build --file Dockerfile.backend_security --tag backend-security:<commit> .`
-  y luego ejecuta Snyk Container sobre esa misma imagen, incluidos paquetes del
-  sistema y dependencias de aplicacion admitidas por Snyk.
+  y luego ejecuta `trivy image --image-src docker --scanners vuln` sobre esa
+  misma imagen, con paquetes del sistema y bibliotecas de aplicacion.
+  Conserva el JSON nativo como `image/trivy_raw.json`. Al igual que en el
+  pipeline de releases, `trivy convert --format sarif` deriva
+  `image/trivy_results.sarif` de ese unico JSON, sin repetir el escaneo.
+
+No hay lanes de IaC, dependencias separado ni Snyk Container. La unica adaptacion
+del analisis de imagen es sustituir el pull y el SBOM por la construccion local
+y el escaneo directo con Trivy. No se ejecutan consolidacion ni publicacion S3:
+el formato de publicacion a DefectDojo sigue siendo SARIF.
 
 No se genera SBOM, no se descarga una imagen de release de un registry y no se
 publica la imagen construida. Docker puede descargar la imagen base `FROM`
@@ -152,8 +154,12 @@ configurado. No se incorporan acciones privadas ni codigo de otras organizacione
 
 Cada lane conserva su **SARIF nativo 2.1.0** y estado/procedencia como artifact
 de Actions durante 30 dias. Los resultados no se filtran por severidad.
-Snyk exit **0/1** significa analisis completado sin/con hallazgos: ambos permiten
-publicar evidencia. Este flujo es de recopilacion, **no una puerta de aprobacion
+Snyk Code exit **0/1** significa analisis completado sin/con hallazgos.
+Trivy usa exit **0** para un escaneo completado, incluso con vulnerabilidades;
+sus errores no se confunden con hallazgos. El JSON y SARIF deben conservar el
+mismo numero de observaciones, y la imagen Python requiere deteccion de su
+sistema operativo: un analisis incompleto no se publica como limpio.
+Este flujo es de recopilacion, **no una puerta de aprobacion
 por vulnerabilidades**. Errores de herramienta, construccion, autenticacion,
 SARIF ausente/invalido o publicacion dejan el workflow fallido. Los otros lanes
 pueden terminar y publicar evidencia parcial, explicitamente marcada.
@@ -165,8 +171,9 @@ pueden terminar y publicar evidencia parcial, explicitamente marcada.
   crea si no existe. No modifica ni mueve un Product ajeno.
 - **Engagement:** `<owner>/<repo>:1.0 (run <GitHub run ID>)`. Cada push conserva
   evidencia independiente, con repositorio, rama, commit y enlace a Actions.
-- **Tests:** Code, Open Source, IaC aplicable y Container, importados mediante el
-  parser **SARIF**. Un reintento del mismo run reutiliza los Tests existentes
+- **Tests:** exactamente `Source Code: Snyk Code` y `TPL Build: Container Image`,
+  con el mismo parser **SARIF** y nombres del pipeline de releases.
+  Un reintento del mismo run reutiliza los Tests existentes
   por nombre exacto; no usa reimport ni cierra hallazgos anteriores.
 
 Los reintentos conservan los artifacts de cada intento y usan el mas reciente de
