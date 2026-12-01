@@ -1,0 +1,94 @@
+name: Product X release security scan
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ vars.SECURITY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - name: Test pipeline helpers
+        run: python -m unittest discover -s .github/security/tests -v
+      - name: Validate configuration
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+          SNYK_ORG: ${{ vars.SNYK_ORG }}
+          DEFECTDOJO_URL: ${{ secrets.DEFECTDOJO_URL }}
+          DEFECTDOJO_TOKEN: ${{ secrets.DEFECTDOJO_TOKEN }}
+        run: python .github/security/pipeline.py configure
+
+  scan:
+    needs: verify
+    runs-on: ${{ vars.SECURITY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [code, dependencies, iac, container]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Install pinned Snyk CLI
+        run: |
+          npm install --global snyk@1.1309.0
+          snyk --version
+      - name: Resolve Python application dependencies
+        if: matrix.lane == 'dependencies'
+        run: |
+          python -m venv .venv-sca
+          .venv-sca/bin/python -m pip install --requirement requirements.txt
+      - name: Scan and record native evidence
+        env:
+          SCAN_LANE: ${{ matrix.lane }}
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+          SNYK_ORG: ${{ vars.SNYK_ORG }}
+        run: python .github/security/pipeline.py scan "$SCAN_LANE"
+      - name: Preserve reports and explicit scan status
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: snyk-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: security-reports/
+          retention-days: 30
+          if-no-files-found: warn
+
+  publish:
+    needs: [verify, scan]
+    if: ${{ always() && !cancelled() && needs.verify.result == 'success' }}
+    runs-on: ${{ vars.SECURITY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - name: Download this attempt's evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: snyk-*-${{ github.run_id }}-*
+          path: security-reports/
+          merge-multiple: false
+      - name: Import completed scans into DefectDojo
+        env:
+          DEFECTDOJO_URL: ${{ secrets.DEFECTDOJO_URL }}
+          DEFECTDOJO_TOKEN: ${{ secrets.DEFECTDOJO_TOKEN }}
+        run: python .github/security/defectdojo.py
